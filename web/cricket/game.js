@@ -88,11 +88,35 @@ const sfx = {
 // Everything is generated in code (canvas textures), so there are no image files to host.
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-// Rendering resolution steps down automatically if the frame rate drops (see adaptQuality), and the game
-// remembers the step that worked last time, trying one better on each launch.
-const QUALITY = [Math.min(devicePixelRatio, 2), Math.min(devicePixelRatio, 1.5), Math.min(devicePixelRatio, 1.25), 1];
-const quality = { tier: THREE.MathUtils.clamp(Number(store.get('gfx', 0)) - 1, 0, QUALITY.length - 1) || 0, acc: 0, n: 0 };
+// Rendering resolution steps down if the GPU can't keep up and back up when it has room again (see
+// adaptQuality). The steps are fine, so one step is barely visible on a Retina screen. Shadows stay on at
+// every step: their cost is in shading the grass, which shrinks with resolution anyway.
+const MAX_DPR = Math.min(devicePixelRatio, 2);
+const QUALITY = [...new Set([MAX_DPR, 1.75, 1.5, 1.25, 1].map((d) => Math.min(d, MAX_DPR)))];
+// 'gfx2': the earlier 'gfx' setting only ever stepped down, so it is left behind rather than trusted.
+const quality = { tier: THREE.MathUtils.clamp(Number(store.get('gfx2', 0)) || 0, 0, QUALITY.length - 1), samples: [], good: 0, tryingUp: false, failedUp: false };
 renderer.setPixelRatio(QUALITY[quality.tier]);
+// GPU time per frame, where the browser can measure it (Chrome and Edge can). Frame intervals alone are
+// misleading: a browser capping the frame rate (battery saver) looks just like a slow GPU.
+const gpuTimer = (() => {
+  const gl = renderer.getContext();
+  const ext = gl.getExtension?.('EXT_disjoint_timer_query_webgl2');
+  if (!ext) return null;
+  const busy = [];
+  return {
+    begin() { const q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q); return q; },
+    end(q) { gl.endQuery(ext.TIME_ELAPSED_EXT); busy.push(q); },
+    // Results arrive a frame or two later; collect whatever has finished.
+    poll(out) {
+      while (busy.length && gl.getQueryParameter(busy[0], gl.QUERY_RESULT_AVAILABLE)) {
+        const q = busy.shift();
+        if (!gl.getParameter(ext.GPU_DISJOINT_EXT)) out.push(gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6);
+        gl.deleteQuery(q);
+      }
+      while (busy.length > 10) gl.deleteQuery(busy.shift()); // never let unanswered queries pile up
+    },
+  };
+})();
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
@@ -853,9 +877,13 @@ function turnToward(g, ry, dt, rate = 9) {
   g.rotation.y += THREE.MathUtils.clamp(d, -rate * dt, rate * dt);
 }
 
-// Everyone back in position and facing the batter (the bowler is placed by the run-up).
+// Everyone back in position and facing the batter (the bowler is placed by the run-up). fieldSnap records how
+// far anyone was still from their place, i.e. how big a jump the reset made.
+const fieldSnap = { max: 0 };
 function resetField() {
+  fieldSnap.max = 0;
   for (const f of fielders) {
+    fieldSnap.max = Math.max(fieldSnap.max, Math.hypot(f.p.g.position.x - f.home.x, f.p.g.position.z - f.home.z));
     f.p.g.position.copy(f.home);
     f.p.g.rotation.set(0, f.homeRy, 0);
     f.p.last.copy(f.home);
@@ -872,7 +900,9 @@ function walkHome(dt) {
     const d = _walk.length();
     g.position.y = 0;
     if (d > 0.15) {
-      g.position.addScaledVector(_walk, Math.min(3.5 * dt, d) / d);
+      // Walk back from nearby, jog back from far away, so everyone is home by the time the bowler is in stride.
+      const speed = THREE.MathUtils.clamp(1.5 + 0.5 * d, 3.5, 8);
+      g.position.addScaledVector(_walk, Math.min(speed * dt, d) / d);
       turnToward(g, Math.atan2(_walk.x, _walk.z), dt);
     } else {
       turnToward(g, f.homeRy, dt, 4);
@@ -2190,23 +2220,69 @@ function setHud(key, value, apply) { if (hudShown[key] !== value) { hudShown[key
 const _camTarget = new THREE.Vector3();
 const _camBall = new THREE.Vector3();
 
-function adaptQuality(ms) {
-  if (ms > 100 || document.hidden) return; // a stall or a background tab, not a slow machine
-  quality.acc += ms;
-  if (++quality.n < 120) return;
-  const avg = quality.acc / quality.n;
-  quality.acc = quality.n = 0;
-  if (avg > 21 && quality.tier < QUALITY.length - 1) {
-    quality.tier++;
-    renderer.setPixelRatio(QUALITY[quality.tier]);
-    resize();
-    if (quality.tier === QUALITY.length - 1) {
-      sun.shadow.mapSize.set(1024, 1024);
-      sun.shadow.map?.dispose();
-      sun.shadow.map = null;
-    }
+// Judges every ~90 frames whether the GPU is struggling (step resolution down) or has plenty of room
+// (step back up after ~7 s of that). If a step up turns out too much, it steps back and stays there for the session.
+function judgeQuality(samples, timed) {
+  const s = samples.sort((a, b) => a - b);
+  if (timed) {
+    const p75 = s[Math.floor(s.length * 0.75)];
+    pacing.gpuMs = p75;
+    return p75 > 14 ? 'slow' : p75 < 9 ? 'roomy' : 'ok'; // GPU ms: over 14 can't hold 60 fps
   }
-  store.set('gfx', quality.tier);
+  // Frame intervals only: slow on average, unless they sit steadily near 33 ms, which is the browser capping
+  // the frame rate rather than the GPU falling behind.
+  const avg = s.reduce((a, x) => a + x, 0) / s.length;
+  const med = s[s.length >> 1];
+  const capped = med > 30 && s.filter((x) => Math.abs(x - med) < 2).length > s.length * 0.8;
+  return avg > 21 && !capped ? 'slow' : avg < 18 ? 'roomy' : 'ok';
+}
+// Frame pacing for high-refresh displays (120 Hz): if the GPU can't reliably finish a frame in one refresh,
+// frames alternate between 120 and 60 fps, which looks like judder. A steady 60 looks smoother, so then the
+// game draws on every other refresh, and goes back to every refresh once there's room again.
+const pacing = { halve: false, lastSeen: 0, lastRun: -1e9, refresh: [], gpuMs: 0 };
+function updatePacing() {
+  const r = pacing.refresh.sort((a, b) => a - b);
+  const fastDisplay = r.length > 30 && r[Math.floor(r.length * 0.1)] < 10.5; // refreshes at ~95 Hz or more
+  pacing.refresh.length = 0;
+  if (!gpuTimer) return;
+  if (!pacing.halve && fastDisplay && pacing.gpuMs > 7.5) pacing.halve = true;
+  else if (pacing.halve && pacing.gpuMs < 6) pacing.halve = false;
+}
+function loop(now) {
+  const gap = now - pacing.lastSeen;
+  if (gap > 0 && gap < 100) pacing.refresh.push(gap);
+  pacing.lastSeen = now;
+  const sinceRun = now - pacing.lastRun;
+  if (pacing.halve && sinceRun >= 0 && sinceRun < 12) return; // skip this refresh: keeps a steady ~60 fps
+  pacing.lastRun = now;
+  frame(now);
+}
+function setQuality(tier) {
+  quality.tier = tier;
+  renderer.setPixelRatio(QUALITY[tier]);
+  resize();
+  store.set('gfx2', tier);
+}
+function adaptQuality(intervalMs) {
+  if (document.hidden || S.screen === 'paused') { quality.samples.length = 0; return; } // not representative
+  if (gpuTimer) gpuTimer.poll(quality.samples);
+  else if (intervalMs > 0 && intervalMs < 100) quality.samples.push(intervalMs); // over 100 ms is a stall, not a slow machine
+  if (quality.samples.length < 90) return;
+  const verdict = judgeQuality(quality.samples, !!gpuTimer);
+  quality.samples.length = 0;
+  updatePacing();
+  if (verdict === 'slow') {
+    if (quality.tryingUp) quality.failedUp = true;
+    quality.tryingUp = false;
+    quality.good = 0;
+    if (quality.tier < QUALITY.length - 1) setQuality(quality.tier + 1);
+  } else if (verdict === 'roomy' && quality.tier > 0 && !quality.failedUp) {
+    quality.tryingUp = false;
+    if (++quality.good >= 5) { quality.good = 0; quality.tryingUp = true; setQuality(quality.tier - 1); }
+  } else {
+    quality.good = 0;
+    quality.tryingUp = false;
+  }
 }
 
 function frame(now) {
@@ -2251,12 +2327,14 @@ function frame(now) {
       S.del = makeDelivery(S.diff, S.balls);
       S.phase = 'runup';
       S.phaseT = 0;
-      // Back behind the batter by now, so any fielder still walking in can take their place unseen.
+      S.fieldSet = false;
       placeKeeper(S.del.spin);
-      resetField();
     } else if (S.phase === 'idle') {
       walkHome(dt);
     } else if (S.phase === 'runup') {
+      // Fielders keep jogging in through the start of the run-up; whatever is left is settled well before release.
+      if (S.phaseT < 1) walkHome(dt);
+      else if (!S.fieldSet) { S.fieldSet = true; resetField(); }
       const k = Math.min(1, S.phaseT / 1.7);
       bowler.g.position.set(S.del.spin ? -0.7 : -1.0, Math.abs(Math.sin(S.phaseT * 12)) * 0.08 * (1 - k), THREE.MathUtils.lerp(-34, BOWL_Z - 1.2, k));
       bowler.g.rotation.y = 0;
@@ -2325,7 +2403,7 @@ function frame(now) {
       updateHit(dt);
     } else if (S.phase === 'result') {
       if (S.hit) settleBall(S.hit, dt);
-      if (S.phaseT > 0.8) walkHome(dt); // a moment to take in the call, then everyone heads back
+      if (S.phaseT > 0.4) walkHome(dt); // a moment to take in the call, then everyone heads back
       if (S.phaseT > 2.2 && !checkEnd()) nextBall(0.6);
     }
   }
@@ -2413,9 +2491,11 @@ function frame(now) {
     animatePeople(dt);
   }
   drawFieldMap(dt);
+  const gpuQuery = gpuTimer?.begin();
   renderer.render(scene, camera);
+  if (gpuQuery) gpuTimer.end(gpuQuery);
 }
-renderer.setAnimationLoop(frame);
+renderer.setAnimationLoop(loop);
 // Canvas text (big screen) needs the web font; redraw once it has loaded.
 document.fonts?.ready.then(() => {
   bigScreen.invalidate();
@@ -2441,6 +2521,7 @@ for (const o of scene.children) {
 
 // For automated checks only.
 window.__boundary = { S, DIFFS, MODES, playShot, startInnings, clockNow, makeDelivery, fielders, bowlerFielder, keeper, ball, camera, renderer,
-  toMenu, nextBall, resolveShot, updateHit, settleBall, pad, frame, world, lefty, bat, batPivot, batter, bp, trailLine,
-  get phoneLag() { return phoneLag; }, set phoneLag(v) { phoneLag = v; }, get cal() { return cal; } };
+  toMenu, nextBall, resolveShot, updateHit, settleBall, pad, frame, world, lefty, bat, batPivot, batter, bp, trailLine, fieldSnap,
+  get phoneLag() { return phoneLag; }, set phoneLag(v) { phoneLag = v; }, get cal() { return cal; },
+  quality, QUALITY, adaptQuality, judgeQuality, gpuTimer, pacing, loop, updatePacing };
 

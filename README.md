@@ -116,6 +116,9 @@ The side facing the bowler is the bat face.
   one run short of the target leaves the scores level, which is a tie.
 - **Pausing:** Esc or the phone's Pause button; switching to another tab or window pauses too. Esc while taking guard
   goes back to the menu.
+- **Graphics:** the game measures how long the GPU takes per frame (in Chrome and Edge). If it can't hold 60 fps, the
+  rendering resolution steps down in small steps; when there's room again it steps back up. On 120 Hz screens that
+  can't quite be kept full, it draws a steady 60 fps instead of alternating between 60 and 120.
 
 Open <http://localhost:8080/cricket/>. Mouse: move up to lift the bat, flick down and sideways to swing.
 Keys: ← ↓ → to swing, hold Shift to loft. Tuning lives at the top of `web/cricket/game.js`.
