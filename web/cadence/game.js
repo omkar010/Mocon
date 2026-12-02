@@ -485,6 +485,9 @@ const inputDelay = () => (S.input === 'phone' ? 0.06 : 0.02) + S.offsetMs / 1000
 
 function startSong() {
   synth.ensure();
+  // Full volume again, in case the last song faded out on a fail moments ago.
+  synth.master.gain.cancelScheduledValues(synth.now);
+  synth.master.gain.value = 0.8;
   clearNotes();
   const song = SONGS[S.songIdx];
   S.chart = buildSong(song, S.diff);
@@ -579,7 +582,11 @@ function finish(cleared) {
   if (!cleared) {
     // Fade out whatever is scheduled.
     synth.master.gain.setTargetAtTime(0, synth.now, 0.1);
-    setTimeout(() => { synth.master.gain.cancelScheduledValues(synth.now); synth.master.gain.value = 0.8; }, 900);
+    setTimeout(() => {
+      if (S.mode !== 'results') return; // a new song already restored the volume
+      synth.master.gain.cancelScheduledValues(synth.now);
+      synth.master.gain.value = 0.8;
+    }, 900);
   }
   const notes = S.chart.notes.filter((n) => !n.mine).length;
   const acc = notes ? (S.perfect + 0.6 * S.good) / notes : 0;
@@ -609,7 +616,8 @@ function finish(cleared) {
     $('resTiming').textContent = n >= 8 ? 'Your timing is centered. Nice.' : '';
     S.suggestedOffset = null;
   }
-  setTimeout(() => $('results').classList.add('show'), cleared ? 600 : 900);
+  // Only if still on these results: Start on the phone can begin a new song before this shows.
+  setTimeout(() => { if (S.mode === 'results') $('results').classList.add('show'); }, cleared ? 600 : 900);
 }
 
 // ---------------------------------------------------------------- Input: slash detection
@@ -807,6 +815,9 @@ pad.addEventListener('disconnect', () => {
   renderMenu();
   if (S.input === 'phone') pause('disconnect');
 });
+// Switching to another tab or window pauses the song. Without this the music clock keeps running while the
+// game isn't drawing, and every note in between counts as missed on return.
+document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
 if (!Mocon.isSupported()) {
   $('btnPhone').disabled = true;
   $('menuStatus').textContent = 'This browser can\'t use Bluetooth. Use Chrome or Edge for phone play, or play with mouse / keys.';

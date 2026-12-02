@@ -28,6 +28,7 @@ const BALL_R = 0.045;
 const CONTACT_Z = -0.75; // where bat meets ball, just in front of the crease
 const FIELD_CENTER = new THREE.Vector2(0, -10);
 const BOUNDARY_R = 58;
+const ROPE_TUBE = 0.16; // the rope's thickness (radius); a ball touching it is a boundary
 const STUMP_Z = 0;
 const BOWL_Z = -20.12;
 
@@ -87,11 +88,35 @@ const sfx = {
 // Everything is generated in code (canvas textures), so there are no image files to host.
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-// Rendering resolution steps down automatically if the frame rate drops (see adaptQuality), and the game
-// remembers the step that worked last time, trying one better on each launch.
-const QUALITY = [Math.min(devicePixelRatio, 2), Math.min(devicePixelRatio, 1.5), Math.min(devicePixelRatio, 1.25), 1];
-const quality = { tier: Math.max(0, Number(localStorage.getItem('boundary.gfx') || 0) - 1), acc: 0, n: 0 };
+// Rendering resolution steps down if the GPU can't keep up and back up when it has room again (see
+// adaptQuality). The steps are fine, so one step is barely visible on a Retina screen. Shadows stay on at
+// every step: their cost is in shading the grass, which shrinks with resolution anyway.
+const MAX_DPR = Math.min(devicePixelRatio, 2);
+const QUALITY = [...new Set([MAX_DPR, 1.75, 1.5, 1.25, 1].map((d) => Math.min(d, MAX_DPR)))];
+// 'gfx2': the earlier 'gfx' setting only ever stepped down, so it is left behind rather than trusted.
+const quality = { tier: THREE.MathUtils.clamp(Number(store.get('gfx2', 0)) || 0, 0, QUALITY.length - 1), samples: [], good: 0, tryingUp: false, failedUp: false };
 renderer.setPixelRatio(QUALITY[quality.tier]);
+// GPU time per frame, where the browser can measure it (Chrome and Edge can). Frame intervals alone are
+// misleading: a browser capping the frame rate (battery saver) looks just like a slow GPU.
+const gpuTimer = (() => {
+  const gl = renderer.getContext();
+  const ext = gl.getExtension?.('EXT_disjoint_timer_query_webgl2');
+  if (!ext) return null;
+  const busy = [];
+  return {
+    begin() { const q = gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q); return q; },
+    end(q) { gl.endQuery(ext.TIME_ELAPSED_EXT); busy.push(q); },
+    // Results arrive a frame or two later; collect whatever has finished.
+    poll(out) {
+      while (busy.length && gl.getQueryParameter(busy[0], gl.QUERY_RESULT_AVAILABLE)) {
+        const q = busy.shift();
+        if (!gl.getParameter(ext.GPU_DISJOINT_EXT)) out.push(gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6);
+        gl.deleteQuery(q);
+      }
+      while (busy.length > 10) gl.deleteQuery(busy.shift()); // never let unanswered queries pile up
+    },
+  };
+})();
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.0;
@@ -103,7 +128,12 @@ const scene = new THREE.Scene();
 const HORIZON = 0xd6e6f2;
 scene.background = new THREE.Color(HORIZON);
 scene.fog = new THREE.Fog(HORIZON, 160, 420);
-const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 900);
+// Near plane at 25 cm: nothing comes closer to the camera, and a larger near plane gives the depth buffer far
+// more precision at a distance, where the ground's thin layers (grass, square, pitch, creases) would otherwise flicker.
+const camera = new THREE.PerspectiveCamera(50, 1, 0.25, 900);
+// The ground is drawn in thin layers a few millimetres apart. Each layer gets a fixed depth offset over the one
+// below, so they never fight over the same depth (which shows as blinking patches when the camera moves).
+const groundLayer = (n) => ({ polygonOffset: true, polygonOffsetFactor: -n, polygonOffsetUnits: -4 * n });
 // Everything on the field (surface, players, ball). For a left-handed batter this group is mirrored, so the
 // game logic always works in right-handed coordinates; the stadium (and its text) is never mirrored.
 const world = new THREE.Group();
@@ -208,7 +238,7 @@ resize();
     g.fillStyle = rg;
     g.fillRect(0, 0, w, h);
   });
-  const square = new THREE.Mesh(new THREE.PlaneGeometry(18, 34), new THREE.MeshStandardMaterial({ map: squareTex, roughness: 1, transparent: true, depthWrite: false }));
+  const square = new THREE.Mesh(new THREE.PlaneGeometry(18, 34), new THREE.MeshStandardMaterial({ map: squareTex, roughness: 1, transparent: true, depthWrite: false, ...groundLayer(1) }));
   square.rotation.x = -Math.PI / 2;
   square.position.set(0, 0.001, -10.06);
   square.receiveShadow = true;
@@ -244,13 +274,13 @@ resize();
       g.stroke();
     }
   });
-  const pitch = new THREE.Mesh(new THREE.PlaneGeometry(3.05, 24), new THREE.MeshStandardMaterial({ map: pitchTex, roughness: 1 }));
+  const pitch = new THREE.Mesh(new THREE.PlaneGeometry(3.05, 24), new THREE.MeshStandardMaterial({ map: pitchTex, roughness: 1, ...groundLayer(2) }));
   pitch.rotation.x = -Math.PI / 2;
   pitch.position.set(0, 0.003, -10.06);
   pitch.receiveShadow = true;
   world.add(pitch);
 
-  const white = new THREE.MeshBasicMaterial({ color: 0xf6f6f0 });
+  const white = new THREE.MeshBasicMaterial({ color: 0xf6f6f0, ...groundLayer(3) }); // creases and the inner-circle markers
   const line = (w, d, x, z) => {
     const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d), white);
     m.rotation.x = -Math.PI / 2;
@@ -270,14 +300,16 @@ resize();
   for (let a = 0; a <= Math.PI; a += 0.11) ringPts.push([Math.cos(a) * R30, BOWL_Z - Math.sin(a) * R30]);
   for (let a = Math.PI; a <= Math.PI * 2; a += 0.11) ringPts.push([Math.cos(a) * R30, -Math.sin(a) * R30]);
   for (let z = BOWL_Z; z < 0; z += 3) { ringPts.push([R30, z]); ringPts.push([-R30, z]); }
-  const discs = new THREE.InstancedMesh(new THREE.CircleGeometry(0.28, 12), white, ringPts.length);
+  // Its own material: sharing one between plain and instanced meshes makes three.js re-check the shader
+  // program every time it switches between them, every frame.
+  const discs = new THREE.InstancedMesh(new THREE.CircleGeometry(0.28, 12), white.clone(), ringPts.length);
   const m = new THREE.Matrix4();
   const rx = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
   ringPts.forEach(([x, z], i) => discs.setMatrixAt(i, m.makeTranslation(x, 0.006, z).multiply(rx)));
   world.add(discs);
 
   // Boundary rope.
-  const rope = new THREE.Mesh(new THREE.TorusGeometry(BOUNDARY_R, 0.16, 8, 200), new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.5 }));
+  const rope = new THREE.Mesh(new THREE.TorusGeometry(BOUNDARY_R, ROPE_TUBE, 8, 200), new THREE.MeshStandardMaterial({ color: 0xf2f2f2, roughness: 0.5 }));
   rope.rotation.x = -Math.PI / 2;
   rope.position.set(FIELD_CENTER.x, 0.12, FIELD_CENTER.y);
   world.add(rope);
@@ -451,8 +483,14 @@ const bigScreen = (() => {
   screen.lookAt(FIELD_CENTER.x, 36, FIELD_CENTER.y);
   screen.translateZ(0.6);
   scene.add(frame, screen);
+  let shown = '';
   return {
+    // Redraw (and re-upload the 1024x440 texture) only when what it shows has changed.
+    invalidate() { shown = ''; },
     draw(lines) {
+      const key = JSON.stringify(lines);
+      if (key === shown) return;
+      shown = key;
       const g = c.getContext('2d');
       g.fillStyle = '#06120b'; g.fillRect(0, 0, c.width, c.height);
       g.fillStyle = '#ffcc33'; g.fillRect(0, 0, c.width, 90);
@@ -806,19 +844,76 @@ for (const [x, z, ry] of [[0.9, BOWL_Z - 1.6, 0], [-24, 1, Math.PI / 2]]) {
 }
 
 // Fielders (bowler joins in after delivering). Positions for a right-handed batter.
+// The keeper stands back, behind the batting camera (KEEPER_Z): standing up at the stumps would put their
+// helmet right in front of the lens.
+const KEEPER_Z = { pace: 11, spin: 7 };
 const FIELD = [
-  ['keeper', 0.2, 3.4], ['point', 17, -2], ['cover', 18, -15], ['mid-on', -8, -28], ['midwicket', -18, -15],
+  ['keeper', 0.3, KEEPER_Z.pace], ['point', 17, -2], ['cover', 18, -15], ['mid-on', -8, -28], ['midwicket', -18, -15],
   ['deep midwicket', -38, -38], ['deep cover', 38, -38], ['fine leg', -26, 24], ['long-off', 18, -60], ['long-on', -18, -60],
 ];
+// Everyone in the field faces the batter between balls.
+const faceBatter = (x, z) => Math.atan2(0 - x, -2 - z);
 const fielders = FIELD.map(([name, x, z]) => {
   const p = name === 'keeper' ? keeper : person(FIELD_KIT.kit, { trim: FIELD_KIT.trim, cap: 0x1b2f5e });
-  p.g.position.set(x, 0, z);
-  p.g.lookAt(0, 0, -2);
+  const f = { name, p, home: new THREE.Vector3(x, 0, z), homeRy: faceBatter(x, z), dropped: false };
+  p.g.position.copy(f.home);
+  p.g.rotation.set(0, f.homeRy, 0);
   p.last.copy(p.g.position);
   world.add(p.g);
-  return { name, p, home: new THREE.Vector3(x, 0, z), dropped: false };
+  return f;
 });
+const keeperF = fielders[0];
 const bowlerFielder = { name: 'bowler', p: bowler, home: new THREE.Vector3(-1.2, 0, -14), dropped: false };
+// Everyone who can field a hit ball, re-sorted each frame by who is best placed. Each keeps a reusable
+// target vector, so chasing the ball allocates nothing per frame.
+const chasers = [...fielders, bowlerFielder];
+for (const f of chasers) { f.target = new THREE.Vector3(); f.cost = 0; }
+const _fDir = new THREE.Vector3();
+const _fBall = new THREE.Vector3();
+const _fRun = new THREE.Vector3();
+// Turn to face a heading at a natural rate instead of snapping round in one frame.
+function turnToward(g, ry, dt, rate = 9) {
+  const d = Math.atan2(Math.sin(ry - g.rotation.y), Math.cos(ry - g.rotation.y));
+  g.rotation.y += THREE.MathUtils.clamp(d, -rate * dt, rate * dt);
+}
+
+// Everyone back in position and facing the batter (the bowler is placed by the run-up). fieldSnap records how
+// far anyone was still from their place, i.e. how big a jump the reset made.
+const fieldSnap = { max: 0 };
+function resetField() {
+  fieldSnap.max = 0;
+  for (const f of fielders) {
+    fieldSnap.max = Math.max(fieldSnap.max, Math.hypot(f.p.g.position.x - f.home.x, f.p.g.position.z - f.home.z));
+    f.p.g.position.copy(f.home);
+    f.p.g.rotation.set(0, f.homeRy, 0);
+    f.p.last.copy(f.home);
+    f.dropped = false;
+  }
+  bowlerFielder.dropped = false;
+}
+// Between balls the fielders walk back toward their places, so less has to jump when the next ball starts.
+const _walk = new THREE.Vector3();
+function walkHome(dt) {
+  for (const f of fielders) {
+    const g = f.p.g;
+    _walk.copy(f.home).sub(g.position).setY(0);
+    const d = _walk.length();
+    g.position.y = 0;
+    if (d > 0.15) {
+      // Walk back from nearby, jog back from far away, so everyone is home by the time the bowler is in stride.
+      const speed = THREE.MathUtils.clamp(1.5 + 0.5 * d, 3.5, 8);
+      g.position.addScaledVector(_walk, Math.min(speed * dt, d) / d);
+      turnToward(g, Math.atan2(_walk.x, _walk.z), dt);
+    } else {
+      turnToward(g, f.homeRy, dt, 4);
+    }
+  }
+}
+// The keeper stands further back to pace than to spin.
+function placeKeeper(spin) {
+  keeperF.home.set(0.3, 0, spin ? KEEPER_Z.spin : KEEPER_Z.pace);
+  keeperF.homeRy = faceBatter(keeperF.home.x, keeperF.home.z);
+}
 
 const ballTex = canvasTex(128, 64, (g, w, h) => {
   g.fillStyle = '#a3121a'; g.fillRect(0, 0, w, h);
@@ -837,8 +932,12 @@ world.add(ball);
 // that coil on the backlift and open on the follow-through, hands on the handle and eyes on the ball.
 const BATTER_BASE = { x: -0.6, z: -0.35 };
 const PIVOT_BASE = new THREE.Vector3(-0.22, 0.95, -0.45);
-const bp = { crouch: 0, fw: 0, foot: 1, strideLatch: 0, rest: 0, side: 0, lift: 0, yaw: 0, lean: 0, hy: 1.2, hp: 0, t: 0 };
+const bp = { crouch: 0, fw: 0, foot: 1, strideLatch: 0, rest: 0, side: 0, lift: 0, lat: 0, yaw: 0, lean: 0, hy: 1.2, hp: 0, t: 0 };
 const STROKE_T = { build: 0.75, exec: 0.14, follow: 0.45 };
+// Sideways footwork: where the blade meets the ball with the batter still in their guard (x, metres), and the
+// furthest the batter goes across to meet a ball outside off stump.
+const LINE_AT_REST = -0.15;
+const LAT_MAX = 1.05;
 const _bv = new THREE.Vector3();
 const _bd = new THREE.Vector3();
 const ARM_DOWN = new THREE.Vector3(0, -1, 0);
@@ -886,6 +985,7 @@ function animateBatter(dt) {
   // and across, standing taller. In practice there is no ball, so lifting the bat triggers a front-foot step.
   let fwT = null;
   let stepK = -1;
+  let latT = 0;
   if (inPlay && S.del?.arrival && (S.phase === 'runup' || S.phase === 'delivery')) {
     const t = S.phase === 'runup' ? S.phaseT - 1.7 : S.phaseT; // seconds since release (negative in the run-up)
     const plant = S.del.arrival - STROKE_T.exec;
@@ -893,15 +993,21 @@ function animateBatter(dt) {
     if (t < start) bp.foot = S.del.bounceAt.z < -6.2 ? -1 : 1;
     stepK = THREE.MathUtils.clamp((t - start) / (plant - start), 0, 1);
     fwT = stepK * stepK * (3 - 2 * stepK);
+    // Moving to the line: across to the off side for a ball outside off stump (or one leaving the batter),
+    // a touch toward leg for one down the leg side, timed with the same step.
+    latT = THREE.MathUtils.clamp(S.del.contactPos.x - LINE_AT_REST, -0.35, LAT_MAX) * fwT;
   } else if (inPlay && (S.phase === 'hit' || S.phase === 'result')) {
     fwT = S.phaseT < STROKE_T.follow + 0.5 ? bp.fw : 0; // hold the shot, then relax
+    latT = S.phaseT < STROKE_T.follow + 0.5 ? bp.lat : 0;
   } else if (inPlay) {
     fwT = 0;
   }
   if (fwT !== null && stepK >= 0) {
     bp.fw = fwT;
+    bp.lat = latT;
     bp.lift = ease(bp.lift, stepK > 0 && stepK < 1 ? Math.sin(Math.PI * stepK) : 0, 18, dt);
   } else {
+    bp.lat = ease(bp.lat, latT, 3, dt);
     if (fwT === null) {
       bp.foot = 1;
       if (swing < -0.55 && bp.crouch > 0.6) bp.strideLatch = 1;
@@ -945,13 +1051,16 @@ function animateBatter(dt) {
   }
   backAnkle.rotation.x = -(backLeg.rotation.x + backKnee.rotation.x);
   frontAnkle.rotation.x = -(frontLeg.rotation.x + frontKnee.rotation.x);
-  // Stand on whichever foot is lower; a lifted foot leaves the ground.
+  // Stand on whichever foot is lower; a lifted foot leaves the ground. The feet cover most of the way to the
+  // ball's line; the hands reach the rest, with the upper body leaning out for the last bit.
   const drop = Math.max(legDrop(backLeg, backKnee), legDrop(frontLeg, frontKnee));
-  batter.g.position.set(BATTER_BASE.x + 0.1 * bk, drop - 0.89, BATTER_BASE.z - 0.3 * st + 0.14 * bk);
+  const feet = THREE.MathUtils.clamp(bp.lat * 0.6, -0.22, 0.6);
+  const reach = Math.max(0, bp.lat - feet);
+  batter.g.position.set(BATTER_BASE.x + 0.1 * bk + feet, drop - 0.89, BATTER_BASE.z - 0.3 * st + 0.14 * bk);
 
   const follow = Math.max(0, swing);
   const back = Math.max(0, -swing);
-  const leanT = 0.34 * c + 0.12 * st - 0.15 * bk - 0.3 * Math.max(0, swing - 1.3) + Math.sin(bp.t * 1.6) * 0.012 * (1 - bp.fw);
+  const leanT = 0.34 * c + 0.12 * st - 0.15 * bk + 0.35 * reach - 0.3 * Math.max(0, swing - 1.3) + Math.sin(bp.t * 1.6) * 0.012 * (1 - bp.fw);
   // Back-foot leg-side shots (pull, hook) pivot hard on the back foot.
   const yawT = -0.3 * Math.min(back, 1.5) + 0.5 * Math.min(follow, 1.6) - 0.3 * bp.side * Math.min(follow, 1)
     + 0.4 * bk * Math.max(0, -bp.side) * Math.min(follow, 1);
@@ -961,7 +1070,7 @@ function animateBatter(dt) {
 
   // Hands ride up with the backlift and through with the follow-through, and travel with the feet.
   batPivot.position.set(
-    PIVOT_BASE.x + d.x * 0.12 + 0.04 * c + 0.08 * bk,
+    PIVOT_BASE.x + d.x * 0.12 + 0.04 * c + 0.08 * bk + bp.lat,
     PIVOT_BASE.y + (1 + d.y) * 0.22 - 0.06 * c + 0.04 * bk,
     PIVOT_BASE.z + d.z * 0.16 - 0.26 * st + 0.12 * bk,
   );
@@ -983,7 +1092,7 @@ function animateBatter(dt) {
   bp.hp = ease(bp.hp, hp, 14, dt);
   batter.headG.rotation.set(bp.hp, bp.hy, 0, 'YXZ');
 }
-const shadowDot = new THREE.Mesh(new THREE.CircleGeometry(0.06, 16), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3 }));
+const shadowDot = new THREE.Mesh(new THREE.CircleGeometry(0.06, 16), new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3, ...groundLayer(4) }));
 shadowDot.rotation.x = -Math.PI / 2;
 world.add(shadowDot);
 // Motion blur behind the ball: a soft streak that faces the camera and tapers off.
@@ -1009,7 +1118,7 @@ world.add(trailLine);
 const _camLocal = new THREE.Vector3();
 const _seg = new THREE.Vector3();
 const _off = new THREE.Vector3();
-const pitchMarker = new THREE.Mesh(new THREE.RingGeometry(0.1, 0.16, 24), new THREE.MeshBasicMaterial({ color: 0xffcc33, transparent: true, opacity: 0 }));
+const pitchMarker = new THREE.Mesh(new THREE.RingGeometry(0.1, 0.16, 24), new THREE.MeshBasicMaterial({ color: 0xffcc33, transparent: true, opacity: 0, ...groundLayer(4) }));
 pitchMarker.rotation.x = -Math.PI / 2;
 world.add(pitchMarker);
 
@@ -1023,7 +1132,7 @@ function makeDelivery(diffKey, ballNo) {
   const speed = kmh / 3.6;
   const r = Math.random();
   let length;
-  if (!spin && r < d.short) length = rand(-10, -8); // bouncer
+  if (!spin && r < d.short) length = rand(-12, -9.5); // bouncer: dug in short, it reaches the batter at chest to head height
   else if (r < d.short + 0.12) length = rand(-1.6, -0.9); // yorker
   else if (r < 0.6) length = rand(-4.5, -2.5); // full
   else length = rand(-7, -4.5); // good length
@@ -1044,6 +1153,8 @@ function makeDelivery(diffKey, ballNo) {
   let arrival = null;
   let contactPos = null;
   let hitsStumps = false;
+  let stumpT = null; // when it reaches the stumps, and where in the path that is
+  let stumpI = 0;
   while (t < 3 && p.z < 3) {
     path.push(p.clone());
     v.y -= G * h;
@@ -1058,9 +1169,13 @@ function makeDelivery(diffKey, ballNo) {
     }
     t += h;
     if (arrival === null && prevZ < CONTACT_Z && p.z >= CONTACT_Z) { arrival = t; contactPos = p.clone(); }
-    if (prevZ < STUMP_Z && p.z >= STUMP_Z) hitsStumps = Math.abs(p.x) < 0.13 + BALL_R && p.y < 0.72 + BALL_R && p.y > 0;
+    if (prevZ < STUMP_Z && p.z >= STUMP_Z) {
+      hitsStumps = Math.abs(p.x) < 0.13 + BALL_R && p.y < 0.72 + BALL_R && p.y > 0;
+      stumpT = t;
+      stumpI = path.length - 1;
+    }
   }
-  return { path, h, arrival, contactPos, hitsStumps, kmh, spin, bounceAt, velAtContact: v.clone() };
+  return { path, h, arrival, contactPos, hitsStumps, stumpT, stumpI, kmh, spin, bounceAt, velAtContact: v.clone() };
 }
 
 // ---------------------------------------------------------------- Match state
@@ -1072,11 +1187,12 @@ const S = {
   phase: 'idle', phaseT: 0, // idle | runup | delivery | hit | result
   clock: 0,
   input: null,
-  runs: 0, wickets: 0, balls: 0, fours: 0, sixes: 0, over: [],
+  runs: 0, wickets: 0, balls: 0, fours: 0, sixes: 0,
+  over: [], overStart: 0, overStartBall: 0, // every ball's result, and where the current over starts in it
   del: null, releaseAt: 0,
   hit: null, // { vel, pos, bounced, start, catcher... }
   shots: [], // where each scoring shot this innings ended up, for the field map
-  shot: null, missed: false,
+  shot: null, missed: false, earlySwing: false,
 };
 
 // Batters and bowlers are made-up names for the broadcast graphics.
@@ -1118,7 +1234,7 @@ function inningsLabel() {
     $('sbInfo').innerHTML = `<div>Nets</div><small>Run rate ${rr} · ${S.fours}×4 · ${S.sixes}×6</small>`;
     screenNeed = `RUN RATE ${rr}`;
   }
-  $('thisOver').innerHTML = S.over.slice(-6).map((o) =>
+  $('thisOver').innerHTML = S.over.slice(S.overStart).map((o) =>
     `<b class="${o === 'W' ? 'out' : o === 4 ? 'four' : o === 6 ? 'six' : o === 'wd' ? 'wd' : ''}">${o === 0 ? '•' : o}</b>`).join('');
   $('mtMode').textContent = m.label.toUpperCase();
   $('mtLevel').textContent = DIFFS[S.diff].label.toUpperCase();
@@ -1127,8 +1243,9 @@ function inningsLabel() {
 
 function startInnings() {
   sfx.ensure();
-  Object.assign(S, { runs: 0, wickets: 0, balls: 0, fours: 0, sixes: 0, over: [], shots: [], screen: 'play' });
+  Object.assign(S, { runs: 0, wickets: 0, balls: 0, fours: 0, sixes: 0, over: [], overStart: 0, overStartBall: 0, shots: [], screen: 'play' });
   newStats();
+  resetField();
   inningsLabel();
   ['menu', 'end', 'pause'].forEach((id) => $(id).classList.remove('show'));
   nextBall(0.8);
@@ -1141,20 +1258,25 @@ function nextBall(delay = 1.2) {
     S.bat.push({ name: BATTERS[S.bat.length % BATTERS.length], r: 0, b: 0, f4: 0, f6: 0, how: 'not out' });
     S.newBatter = false;
   }
+  // A new over starts after every sixth legal ball; its chips start empty.
+  if (S.balls > 0 && S.balls % 6 === 0 && S.overStartBall !== S.balls) {
+    S.overStart = S.over.length;
+    S.overStartBall = S.balls;
+  }
   S.phase = 'idle';
   S.phaseT = -delay;
   S.hit = null;
   S.shot = null;
   S.refine = null;
   S.missed = false;
+  S.earlySwing = false;
   swingBuf.length = 0; // each delivery's swing is measured on its own samples
-  Object.assign(sw, { active: false, prev: null, speed: 0, peak: 0 });
+  Object.assign(sw, { active: false, settling: false, hasPrev: false, speed: 0, peak: 0 });
   S.del = null;
   resetStumps();
   ball.visible = false;
   shadowDot.visible = false;
   pitchMarker.material.opacity = 0;
-  for (const f of [...fielders, bowlerFielder]) { f.dropped = false; }
   bowler.g.position.set(-1.0, 0, -34);
   bowler.g.rotation.set(0, 0, 0);
   bowler.arms.forEach((a) => a.rotation.set(0, 0, 0));
@@ -1163,7 +1285,7 @@ function nextBall(delay = 1.2) {
 }
 
 function endBall(outcome) {
-  // outcome: { runs, out, text, sub }
+  // outcome: { runs, out, text, sub, how }, where how is 'bowled', 'keeper', or the catching fielder's name
   S.phase = 'result';
   S.phaseT = 0;
   if (!S.bat) newStats();
@@ -1173,19 +1295,23 @@ function endBall(outcome) {
     bw.r += 1;
     S.runs += 1;
     S.over.push('wd');
-    banner('Wide', '+1 run, and the ball is bowled again');
+    banner('Wide', `${S.del?.contactPos.y > REACH_Y ? 'Over head height. ' : ''}+1 run, and the ball is bowled again`);
     inningsLabel();
     return;
   }
   S.balls++;
   bw.b++;
   bt.b++;
-  if (S.hit && !S.hit.keeperCatch) S.shots.push({ x: S.hit.pos.x, z: S.hit.pos.z, runs: outcome.runs || 0, out: !!outcome.out });
+  if (S.hit && !S.hit.keeperCatch) {
+    S.shots.push({ x: S.hit.pos.x, z: S.hit.pos.z, runs: outcome.runs || 0, out: !!outcome.out });
+    if (S.shots.length > 60) S.shots.shift(); // the wagon wheel keeps the latest 60, so long Nets sessions stay quick to draw
+  }
   if (outcome.out) {
     S.wickets++;
     S.over.push('W');
     bw.w++;
-    bt.how = (outcome.sub || 'out').replace(/^Caught at /, 'c ').replace(/^Caught behind$/, 'c keeper').replace(/^Through the gate$|^Swung and missed$/, 'bowled');
+    // Scorecard notation: "b Rourke", "c cover b Rourke", "c & b Rourke" when the bowler takes the catch.
+    bt.how = outcome.how === 'bowled' ? `b ${bw.name}` : outcome.how === 'bowler' ? `c & b ${bw.name}` : `c ${outcome.how} b ${bw.name}`;
     S.newBatter = true;
   } else {
     bt.r += outcome.runs;
@@ -1207,15 +1333,17 @@ function checkEnd() {
   const target = m.target[S.diff];
   let result = null;
   if (S.runs >= target) result = 'won';
-  else if (S.wickets >= m.wickets || S.balls >= m.balls) result = 'lost';
+  else if (S.wickets >= m.wickets || S.balls >= m.balls) result = S.runs === target - 1 ? 'tied' : 'lost'; // level scores are a tie
   if (!result) return false;
   S.screen = 'end';
   const key = `wins.${S.mode}.${S.diff}`;
   if (result === 'won') store.set(key, store.get(key, 0) + 1);
-  $('endTitle').textContent = result === 'won' ? 'You won!' : 'Fell short';
+  const allOut = S.wickets >= m.wickets ? ', all out' : '';
+  $('endTitle').textContent = result === 'won' ? 'You won!' : result === 'tied' ? 'Match tied' : 'Fell short';
   $('endText').textContent = result === 'won'
     ? `Chased ${target} with ${m.balls - S.balls} ball${m.balls - S.balls === 1 ? '' : 's'} and ${m.wickets - S.wickets} wicket${m.wickets - S.wickets === 1 ? '' : 's'} to spare.`
-    : `${target - S.runs} short of ${target}${S.wickets >= m.wickets ? ', all out' : ''}.`;
+    : result === 'tied' ? `Scores level on ${S.runs}${allOut}. One more run would have won it.`
+    : `${target - S.runs} short of ${target}${allOut}.`;
   $('stRuns').textContent = S.runs;
   $('stBalls').textContent = S.balls;
   $('stFours').textContent = S.fours;
@@ -1225,7 +1353,8 @@ function checkEnd() {
   $('cardBat').innerHTML = S.bat.map((b) => `<tr><td>${b.name}<small>${b.how}</small></td><td><b>${b.r}</b></td><td>${b.b}</td><td>${b.f4}</td><td>${b.f6}</td><td>${b.b ? ((b.r / b.b) * 100).toFixed(0) : '–'}</td></tr>`).join('');
   $('cardBowl').innerHTML = Object.values(S.bowl).filter((x) => x.b || x.r).map((x) => `<tr><td>${x.name}</td><td>${oversOf(x.b)}</td><td>${x.r}</td><td><b>${x.w}</b></td><td>${x.b ? ((x.r / x.b) * 6).toFixed(1) : '–'}</td></tr>`).join('');
   if (result === 'won') sfx.crowd(1.2);
-  setTimeout(() => $('end').classList.add('show'), 1200);
+  // Only if still on this result: Play again (or the phone's Start) within the delay must not bring it back.
+  setTimeout(() => { if (S.screen === 'end') $('end').classList.add('show'); }, 1200);
   return true;
 }
 
@@ -1236,18 +1365,30 @@ function checkEnd() {
 // stance or leaving the ball stays under ~6 rad/s (checked against recorded swings).
 const SWING = { phone: { start: 8, end: 3 }, mouse: { start: 4, end: 2 } };
 const lefty = () => S.hand === 'left';
-const sw = { prev: null, prevPrev: null, speed: 0, active: false, peak: 0, peakT: 0, peakVec: null, startT: 0 };
-const tipNow = new THREE.Vector3();
+// Reusable vectors: swing detection runs for every motion sample, so it allocates nothing per call.
+const sw = { hasPrev: false, prevT: 0, prevDir: new THREE.Vector3(), speed: 0, active: false, peak: 0, peakT: 0, peakVec: new THREE.Vector3(),
+  lowY: Infinity, lowT: 0, lowVec: new THREE.Vector3(), startT: 0 };
+const _swVel = new THREE.Vector3();
 function feedSwing(dir, t) {
   const cfg = SWING[S.input] || SWING.mouse;
-  const prev = sw.prev;
-  sw.prev = { dir: dir.clone(), t };
-  if (!prev) return;
-  const dt = t - prev.t;
+  const had = sw.hasPrev;
+  const prevT = sw.prevT;
+  const ang = sw.prevDir.angleTo(dir);
+  const vel = _swVel.copy(dir).sub(sw.prevDir);
+  sw.prevDir.copy(dir);
+  sw.prevT = t;
+  sw.hasPrev = true;
+  if (!had) return;
+  const dt = t - prevT;
   if (dt <= 0.001 || dt > 0.2) return;
-  const raw = prev.dir.angleTo(dir) / dt;
+  const raw = ang / dt;
   sw.speed = sw.speed * 0.3 + raw * 0.7;
-  const vel = dir.clone().sub(prev.dir);
+  // After a swing, the bat has to slow down before a new one can start: otherwise the fast follow-through of
+  // an early swing would be read as a second swing (and its timing would skew the Bluetooth delay estimate).
+  if (sw.settling) {
+    if (sw.speed < cfg.end) sw.settling = false;
+    else return;
+  }
   // Any swing counts except the backlift (bat tip moving back and up, toward the camera).
   const backlift = vel.z > 0 && vel.y > 0 && Math.abs(vel.x) < vel.z;
   if (!sw.active && sw.speed > cfg.start && !backlift) {
@@ -1260,50 +1401,55 @@ function feedSwing(dir, t) {
   if (sw.speed > sw.peak) {
     sw.peak = sw.speed;
     sw.peakT = t;
-    sw.peakVec = vel.clone().normalize();
+    sw.peakVec.copy(vel).normalize();
   }
   // Contact happens where the bat reaches the bottom of its arc (tip lowest), which in recorded
   // swings comes ~50-150 ms after the bat tip's fastest moment.
   if (dir.y < sw.lowY) {
     sw.lowY = dir.y;
     sw.lowT = t;
-    sw.lowVec = vel.clone().normalize();
+    sw.lowVec.copy(vel).normalize();
   }
   const pastBottom = sw.lowY < -0.5 && dir.y > sw.lowY + 0.08;
   if (pastBottom || sw.speed < cfg.end || t - sw.startT > 0.4) {
     sw.active = false;
+    sw.settling = true;
     swingFlash = 1;
     const atBottom = sw.lowY < -0.5;
     playShot(atBottom ? sw.lowT : sw.peakT, atBottom ? sw.lowVec : sw.peakVec, sw.peak, null);
   }
 }
 
+// keyLoft is set (true or false) only for keyboard shots, which always use the key's direction.
 function playShot(t, vec, angSpeed, keyLoft) {
   if (S.screen !== 'play' || S.phase !== 'delivery' || S.shot || S.hit) return;
   const del = S.del;
+  const phoneSwing = S.input === 'phone' && keyLoft == null;
   const err = t - (S.releaseAt + del.arrival); // + = late
   const [PERFECT, GOOD, EDGE] = DIFFS[S.diff].win;
   const ms = `${Math.round(Math.abs(err) * 1000)} ms ${err < 0 ? 'early' : 'late'}`;
   if (err < -EDGE) {
     // Too early: tell the player, but don't use up their swing; they can still swing again.
-    if (err > -0.6) timing(`Early by ${Math.round(-err * 1000)} ms, wait for it`, '#ff8a80', err);
+    if (err > -0.6) { S.earlySwing = true; timing(`Early by ${Math.round(-err * 1000)} ms, wait for it`, '#ff8a80', err); }
     return;
   }
-  if (S.input === 'phone') calibrate(err);
-  if (err > EDGE) {
+  // Learn the Bluetooth delay only from swings that met the ball (edge or better): a big miss is a mistake,
+  // not a sign the timing is off.
+  if (phoneSwing && err <= EDGE) calibrate(err);
+  if (err > EDGE || del.broken) {
     S.missed = true;
     S.shot = { err, quality: 0 }; // the ball has gone past
     timing(`Too late (${ms})`, '#ff8a80', err);
     return;
   }
   const cp = del.contactPos;
-  if (cp.x < -1.2 || cp.x > 1.4 || cp.y > 2.1) { S.missed = true; S.shot = { err, quality: 0 }; timing('Out of reach', '#ff8a80', err); return; }
+  if (cp.x < -1.2 || cp.x > 1.4 || cp.y > REACH_Y) { S.missed = true; S.shot = { err, quality: 0 }; timing('Out of reach', '#ff8a80', err); return; }
 
   const quality = Math.abs(err) <= PERFECT ? 1 : Math.abs(err) <= GOOD ? 0.78 : 0.4;
   const incoming = del.velAtContact.length();
   S.shot = { err, quality };
 
-  if (S.input === 'phone') {
+  if (phoneSwing) {
     // Real batting: the ball leaves roughly along the bat face, pulled toward the swing path.
     // The phone held like a handle is the bat; its back is the face.
     const c = contactPhysics(t);
@@ -1357,12 +1503,17 @@ function resolveShot(shot, az) {
   az = THREE.MathUtils.clamp(az, -2.5, 2.5);
 
   if (quality < 0.5) {
-    // Edge: fine, slow, and sometimes straight to the keeper.
+    // Edge: fine and slow. An outside edge (late) can carry to the keeper; an inside edge (early) goes fine on the leg side.
     sfx.edge();
     buzz(30, 160);
     timing(`${err < 0 ? 'Inside edge' : 'Outside edge'} (${ms})`, '#ffcc80', err);
-    if (Math.random() < 0.2) {
-      S.hit = { pos: cp.clone(), vel: new THREE.Vector3(0.3, 0.5, 14), bounced: false, start: S.clock, keeperCatch: true };
+    if (err > 0 && Math.random() < 0.35) {
+      // Carries to the keeper's gloves, standing back.
+      const kp = keeper.g.position;
+      const to = new THREE.Vector3(kp.x, 0.85, kp.z - 0.3);
+      const T = Math.hypot(to.x - cp.x, to.z - cp.z) / THREE.MathUtils.clamp(incoming * 0.55, 12, 26);
+      const vel = new THREE.Vector3((to.x - cp.x) / T, (to.y - cp.y + 0.5 * G * T * T) / T, (to.z - cp.z) / T);
+      S.hit = { pos: cp.clone(), vel, bounced: false, start: S.clock, keeperCatch: true, gloves: to };
       S.phase = 'hit';
       S.phaseT = 0;
       return;
@@ -1403,8 +1554,11 @@ function predictLanding(pos, vel) {
   return new THREE.Vector3(p.x, 0, p.z);
 }
 
-// Too far from the batter to reach: called wide.
-const isWide = (del) => del.contactPos.x > 1.3 || del.contactPos.x < -1.1;
+// Too far from the batter to reach, or over head height (as in limited-overs cricket): called wide.
+const REACH_Y = 2.1;
+// How long after the ball reaches the bat a swing still counts (as "too late"); matches the timing meter's span.
+const LATE_WINDOW = 0.3;
+const isWide = (del) => del.contactPos.x > 1.3 || del.contactPos.x < -1.1 || del.contactPos.y > REACH_Y;
 
 const REGIONS = [
   [-2.5, -1.9, 'fine leg'], [-1.9, -1.2, 'square leg'], [-1.2, -0.45, 'midwicket'], [-0.45, 0.25, 'straight down the ground'],
@@ -1467,46 +1621,60 @@ function updateHit(dt) {
   ball.position.copy(H.pos);
 
   if (H.keeperCatch) {
-    if (H.pos.z > 2.6) {
+    if (H.pos.z >= H.gloves.z) {
       H.done = true;
+      H.pos.copy(H.gloves);
+      ball.position.copy(H.pos);
       sfx.groan();
-      return endBall({ out: true, text: 'OUT!', sub: 'Caught behind' });
+      buzz(300, 255);
+      return endBall({ out: true, text: 'OUT!', sub: 'Caught behind', how: 'keeper' });
     }
     return;
   }
 
   const t = S.clock - H.start;
-  const groundPos = new THREE.Vector2(H.pos.x, H.pos.z);
-  if (groundPos.distanceTo(FIELD_CENTER) > BOUNDARY_R) {
+  // As in the laws of cricket, the ball touching the rope is already a boundary.
+  if (Math.hypot(H.pos.x - FIELD_CENTER.x, H.pos.z - FIELD_CENTER.y) > BOUNDARY_R - ROPE_TUBE - BALL_R) {
     const six = !H.bounced;
+    H.boundary = true;
     sfx.crowd(six ? 1 : 0.6);
     buzz(six ? 250 : 150, 255);
     return endBall({ runs: six ? 6 : 4, text: six ? 'SIX!' : 'FOUR!', sub: `${six ? 'Launched' : 'Raced away'} ${regionOf(H.az)}` });
   }
 
   // Fielders react after a moment, then the two best placed cut across to the ball's path
-  // (or run to where a lofted ball will come down). Everyone else holds position.
-  const all = [...fielders.filter((f) => f.name !== 'keeper'), bowlerFielder];
+  // (or run to where a lofted ball will come down). Everyone else holds position. The keeper, standing
+  // back, chases what goes fine behind the wicket.
+  const all = chasers;
   const sp = Math.hypot(H.vel.x, H.vel.z);
-  const dir = sp > 0.5 ? new THREE.Vector3(H.vel.x / sp, 0, H.vel.z / sp) : null;
-  const ballG = new THREE.Vector3(H.pos.x, 0, H.pos.z);
-  const targetFor = (g) => {
-    if (!H.bounced && H.landing) return H.landing;
-    if (!dir) return ballG;
-    const along = g.position.clone().sub(ballG).dot(dir);
-    return along > 0 ? ballG.clone().addScaledVector(dir, along) : ballG;
+  const dir = sp > 0.5 ? _fDir.set(H.vel.x / sp, 0, H.vel.z / sp) : null;
+  const ballG = _fBall.set(H.pos.x, 0, H.pos.z);
+  // Fielders chase to the rope at most: from beyond it they couldn't field the ball anyway.
+  const inField = (v) => {
+    const dx = v.x - FIELD_CENTER.x, dz = v.z - FIELD_CENTER.y, d = Math.hypot(dx, dz), max = BOUNDARY_R - 1;
+    if (d > max) { v.x = FIELD_CENTER.x + (dx * max) / d; v.z = FIELD_CENTER.y + (dz * max) / d; }
+    return v;
   };
-  const cost = (f) => f.p.g.position.distanceTo(targetFor(f.p.g)) + (dir && f.p.g.position.clone().sub(ballG).dot(dir) < 0 ? 15 : 0);
+  // Where each fielder would run (where a lofted ball comes down, else across to the ball's path ahead of
+  // them), and how costly that is; a ball already past them costs extra.
+  for (const f of all) {
+    const p = f.p.g.position;
+    const along = dir ? (p.x - ballG.x) * dir.x + (p.z - ballG.z) * dir.z : 0;
+    if (!H.bounced && H.landing) inField(f.target.copy(H.landing));
+    else if (dir && along > 0) inField(f.target.copy(ballG).addScaledVector(dir, along));
+    else f.target.copy(ballG);
+    f.target.y = 0;
+    f.cost = Math.hypot(f.target.x - p.x, f.target.z - p.z) + (dir && along < 0 ? 15 : 0);
+  }
   if (t > 0.35) {
-    all.sort((a, b) => cost(a) - cost(b));
+    all.sort((a, b) => a.cost - b.cost);
     all.forEach((f, i) => {
       const g = f.p.g;
-      const target = i < 2 ? targetFor(g) : f.home;
-      const d = target.clone().sub(g.position).setY(0);
-      const run = i < 2 ? 6.5 : 2.5;
-      if (d.length() > 0.2) {
-        g.position.addScaledVector(d.normalize(), Math.min(run * dt, d.length()));
-        g.rotation.y = Math.atan2(d.x, d.z);
+      _fRun.copy(i < 2 ? f.target : f.home).sub(g.position).setY(0);
+      const d = _fRun.length();
+      if (d > 0.2) {
+        g.position.addScaledVector(_fRun, Math.min((i < 2 ? 6.5 : 2.5) * dt, d) / d);
+        turnToward(g, Math.atan2(_fRun.x, _fRun.z), dt);
         g.position.y = i < 2 ? Math.abs(Math.sin(S.clock * 14)) * 0.06 : 0;
       }
     });
@@ -1521,11 +1689,13 @@ function updateHit(dt) {
       const hard = H.vel.length() > 26;
       if (Math.random() < (hard ? 0.35 : 0.5)) {
         H.done = true;
+        H.catcher = f;
         H.pos.copy(fp).setY(1.2);
         ball.position.copy(H.pos);
         sfx.groan();
         buzz(300, 255);
-        return endBall({ out: true, text: 'OUT!', sub: `Caught at ${f.name}` });
+        const sub = f === bowlerFielder ? 'Caught and bowled' : f === keeperF ? 'Caught by the keeper' : `Caught at ${f.name}`;
+        return endBall({ out: true, text: 'OUT!', sub, how: f.name });
       }
       f.dropped = true;
       H.vel.multiplyScalar(0.25);
@@ -1536,10 +1706,45 @@ function updateHit(dt) {
       // Runs depend on how far from the bat it was stopped.
       const d = Math.hypot(H.pos.x, H.pos.z);
       const runs = d < 18 ? 0 : d < 32 ? 1 : d < 58 ? 2 : 3;
-      return endBall({ runs, text: runs ? `${runs} run${runs > 1 ? 's' : ''}` : 'No run', sub: `Fielded at ${f.name}` });
+      H.holder = f; // the fielder has it now: it goes into their hands instead of rolling on
+      return endBall({ runs, text: runs ? `${runs} run${runs > 1 ? 's' : ''}` : 'No run', sub: f === keeperF ? 'Fielded by the keeper' : `Fielded at ${f.name}` });
     }
   }
-  if (t > 14) endBall({ runs: 3, text: '3 runs', sub: 'Well run' });
+  if (t > 14) { H.done = true; endBall({ runs: 3, text: '3 runs', sub: 'Well run' }); }
+}
+
+// After the call: a fielded or caught ball stays in the fielder's hands (and goes with them as they walk
+// back), and a boundary carries on until it hits the boards or lands in the crowd.
+function settleBall(H, dt) {
+  const holder = H.catcher || H.holder;
+  if (holder) {
+    const g = holder.p.g;
+    H.pos.set(g.position.x + Math.sin(g.rotation.y) * 0.35, H.catcher ? 1.2 : 0.9, g.position.z + Math.cos(g.rotation.y) * 0.35);
+    ball.position.copy(H.pos);
+    return;
+  }
+  if (H.done) return;
+  H.vel.y -= G * dt;
+  H.vel.multiplyScalar(1 - 0.16 * dt);
+  H.pos.addScaledVector(H.vel, dt);
+  if (H.pos.y <= BALL_R) {
+    H.pos.y = BALL_R;
+    if (H.vel.y < -1.5) {
+      H.vel.y *= -0.42;
+      H.vel.x *= 0.8;
+      H.vel.z *= 0.8;
+    } else {
+      H.vel.y = 0;
+      const sp = Math.hypot(H.vel.x, H.vel.z);
+      const ns = Math.max(0, sp - 4.5 * dt);
+      if (sp > 0) { H.vel.x *= ns / sp; H.vel.z *= ns / sp; }
+    }
+  }
+  const r = Math.hypot(H.pos.x - FIELD_CENTER.x, H.pos.z - FIELD_CENTER.y);
+  const boards = r > BOUNDARY_R + 2.9 && r < BOUNDARY_R + 3.4 && H.pos.y < 1;
+  const stands = r > BOUNDARY_R + 9 && H.pos.y < 2.2 + (r - BOUNDARY_R - 9) * (12.8 / 21);
+  if (boards || stands) { H.vel.set(0, 0, 0); H.done = true; }
+  ball.position.copy(H.pos);
 }
 
 // ---------------------------------------------------------------- Input
@@ -1557,6 +1762,8 @@ function calibrate(err) {
 }
 const DOWN = new THREE.Vector3(0, -1, 0);
 const BACK = new THREE.Vector3(0, 0, -1);
+const _tipPhone = new THREE.Vector3();
+const _tipMouse = new THREE.Vector3();
 // Bat orientation relative to the guard pose: x = your right, y = up, -z = toward the screen and bowler.
 // Players hold the phone either with its screen toward the TV (like a bat face toward the bowler) or toward
 // themselves. Held toward the TV, the phone is turned 180 degrees about the vertical compared with facing
@@ -1570,8 +1777,13 @@ const visualQ = (q, out) => (lefty() ? out.set(q.x, -q.y, -q.z, q.w) : out.copy(
 // Recent bat states (tip direction, orientation) with timestamps, for reading the moment of contact.
 const swingBuf = [];
 function pushSwingSample(tip, t, speed, q) {
-  swingBuf.push({ tip: tip.clone(), t, speed, q: q.clone() });
-  if (swingBuf.length > 90) swingBuf.shift();
+  // Once full, the oldest sample's objects are reused for the newest.
+  const s = swingBuf.length >= 90 ? swingBuf.shift() : { tip: new THREE.Vector3(), q: new THREE.Quaternion(), t: 0, speed: 0 };
+  s.tip.copy(tip);
+  s.q.copy(q);
+  s.t = t;
+  s.speed = speed;
+  swingBuf.push(s);
 }
 function nearestIndex(buf, t) {
   let i = -1;
@@ -1720,13 +1932,13 @@ pad.addEventListener('motion', (e) => {
   else phoneAnchor += (est - phoneAnchor) * 0.05;
   if (S.screen === 'play') {
     const t = phoneClock.t + phoneAnchor;
-    const tip = DOWN.clone().applyQuaternion(rawQ);
+    const tip = _tipPhone.copy(DOWN).applyQuaternion(rawQ);
     pushSwingSample(tip, t, sw.speed, rawQ);
     feedSwing(tip, t);
     // Loft is confirmed once the swing has finished (speed down to a quarter of its peak).
     if (S.refine && (sw.speed < S.refine.peakSpeed * 0.25 || t - S.refine.peakT > 0.28)) finishRefine();
   } else if (S.screen === 'practice') {
-    practiceFeed(DOWN.clone().applyQuaternion(rawQ), phoneClock.t, rawQ);
+    practiceFeed(_tipPhone.copy(DOWN).applyQuaternion(rawQ), phoneClock.t, rawQ);
   }
 });
 
@@ -1734,19 +1946,22 @@ const mouse = { x: 0.5, y: 0.6 };
 addEventListener('pointermove', (e) => { mouse.x = e.clientX / innerWidth; mouse.y = e.clientY / innerHeight; });
 const mouseEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 const mouseQ = new THREE.Quaternion();
-let keyShift = false;
 addEventListener('keydown', (e) => {
-  if (e.key === 'Shift') keyShift = true;
-  if (e.code === 'Escape') return S.screen === 'paused' ? resume() : pause();
+  if (e.code === 'Escape') {
+    if (S.screen === 'paused') return resume();
+    if (S.screen === 'calibrate' || S.screen === 'practice') return leaveGuard();
+    return pause();
+  }
   const dirs = { ArrowLeft: [-1, 0, -0.4], ArrowRight: [1, 0, -0.4], ArrowDown: [0, 0, -1], ArrowUp: [0, 0, -1] };
   const v = dirs[e.code];
   if (!v || e.repeat) return;
   e.preventDefault();
   if (!S.input) S.input = 'mouse';
   keySwingT = 0.25;
-  playShot(clockNow(), new THREE.Vector3(...v).normalize(), 14, keyShift || e.code === 'ArrowUp');
+  // Shift is read from this key press itself, so a Shift released while the window was in the background
+  // can't leave every later shot lofted.
+  playShot(clockNow(), new THREE.Vector3(...v).normalize(), 14, e.shiftKey || e.code === 'ArrowUp');
 });
-addEventListener('keyup', (e) => { if (e.key === 'Shift') keyShift = false; });
 let keySwingT = 0;
 
 let frameNow = performance.now();
@@ -1925,8 +2140,23 @@ $('btnReconnect').onclick = async () => {
   } catch (err) { $('pauseText').textContent = `Couldn't reconnect: ${err.message}`; }
 };
 
+// Abandon taking guard (Esc, or the phone dropped out) and go back to the menu.
+function leaveGuard(message = '') {
+  pr.done = true;
+  clearTimeout(pr.timer);
+  S.midInnings = false;
+  toMenu();
+  $('menuStatus').textContent = message;
+}
+
 function toMenu() {
   S.screen = 'menu';
+  // Leaving mid-ball: clear the ball and put the field back, so nothing hangs mid-air behind the menu.
+  S.phase = 'idle';
+  S.hit = null;
+  ball.visible = shadowDot.visible = false;
+  resetStumps();
+  resetField();
   ['end', 'pause'].forEach((id) => $(id).classList.remove('show'));
   $('menu').classList.add('show');
   hideBanner();
@@ -1958,7 +2188,14 @@ pad.addEventListener('buttondown', (e) => {
   else if (S.screen === 'paused') resume();
   else if (S.screen === 'end') $('btnAgain').click();
 });
-pad.addEventListener('disconnect', () => { renderMenu(); if (S.input === 'phone') pause('disconnect'); });
+pad.addEventListener('disconnect', () => {
+  renderMenu();
+  if (S.input !== 'phone') return;
+  if (S.screen === 'calibrate' || S.screen === 'practice') leaveGuard('Phone disconnected. Open the Mocon app on your phone and connect again.');
+  else pause('disconnect');
+});
+// Switching tabs or windows mid-ball pauses, instead of the ball hanging in the air until you come back.
+document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
 if (!Mocon.isSupported()) {
   $('btnPhone').disabled = true;
   $('menuStatus').textContent = 'This browser can\'t use Bluetooth. Use Chrome or Edge for phone play, or play with mouse / keys.';
@@ -1978,24 +2215,74 @@ camera.position.set(FIELD_CENTER.x, 30, FIELD_CENTER.y + 78); // start on the me
 camLook.set(0, 0, -12);
 camera.lookAt(camLook);
 const batTarget = new THREE.Quaternion();
+const hudShown = {};
+function setHud(key, value, apply) { if (hudShown[key] !== value) { hudShown[key] = value; apply(value); } }
+const _camTarget = new THREE.Vector3();
+const _camBall = new THREE.Vector3();
 
-function adaptQuality(ms) {
-  if (ms > 100 || document.hidden) return; // a stall or a background tab, not a slow machine
-  quality.acc += ms;
-  if (++quality.n < 120) return;
-  const avg = quality.acc / quality.n;
-  quality.acc = quality.n = 0;
-  if (avg > 21 && quality.tier < QUALITY.length - 1) {
-    quality.tier++;
-    renderer.setPixelRatio(QUALITY[quality.tier]);
-    resize();
-    if (quality.tier === QUALITY.length - 1) {
-      sun.shadow.mapSize.set(1024, 1024);
-      sun.shadow.map?.dispose();
-      sun.shadow.map = null;
-    }
+// Judges every ~90 frames whether the GPU is struggling (step resolution down) or has plenty of room
+// (step back up after ~7 s of that). If a step up turns out too much, it steps back and stays there for the session.
+function judgeQuality(samples, timed) {
+  const s = samples.sort((a, b) => a - b);
+  if (timed) {
+    const p75 = s[Math.floor(s.length * 0.75)];
+    pacing.gpuMs = p75;
+    return p75 > 14 ? 'slow' : p75 < 9 ? 'roomy' : 'ok'; // GPU ms: over 14 can't hold 60 fps
   }
-  localStorage.setItem('boundary.gfx', String(quality.tier));
+  // Frame intervals only: slow on average, unless they sit steadily near 33 ms, which is the browser capping
+  // the frame rate rather than the GPU falling behind.
+  const avg = s.reduce((a, x) => a + x, 0) / s.length;
+  const med = s[s.length >> 1];
+  const capped = med > 30 && s.filter((x) => Math.abs(x - med) < 2).length > s.length * 0.8;
+  return avg > 21 && !capped ? 'slow' : avg < 18 ? 'roomy' : 'ok';
+}
+// Frame pacing for high-refresh displays (120 Hz): if the GPU can't reliably finish a frame in one refresh,
+// frames alternate between 120 and 60 fps, which looks like judder. A steady 60 looks smoother, so then the
+// game draws on every other refresh, and goes back to every refresh once there's room again.
+const pacing = { halve: false, lastSeen: 0, lastRun: -1e9, refresh: [], gpuMs: 0 };
+function updatePacing() {
+  const r = pacing.refresh.sort((a, b) => a - b);
+  const fastDisplay = r.length > 30 && r[Math.floor(r.length * 0.1)] < 10.5; // refreshes at ~95 Hz or more
+  pacing.refresh.length = 0;
+  if (!gpuTimer) return;
+  if (!pacing.halve && fastDisplay && pacing.gpuMs > 7.5) pacing.halve = true;
+  else if (pacing.halve && pacing.gpuMs < 6) pacing.halve = false;
+}
+function loop(now) {
+  const gap = now - pacing.lastSeen;
+  if (gap > 0 && gap < 100) pacing.refresh.push(gap);
+  pacing.lastSeen = now;
+  const sinceRun = now - pacing.lastRun;
+  if (pacing.halve && sinceRun >= 0 && sinceRun < 12) return; // skip this refresh: keeps a steady ~60 fps
+  pacing.lastRun = now;
+  frame(now);
+}
+function setQuality(tier) {
+  quality.tier = tier;
+  renderer.setPixelRatio(QUALITY[tier]);
+  resize();
+  store.set('gfx2', tier);
+}
+function adaptQuality(intervalMs) {
+  if (document.hidden || S.screen === 'paused') { quality.samples.length = 0; return; } // not representative
+  if (gpuTimer) gpuTimer.poll(quality.samples);
+  else if (intervalMs > 0 && intervalMs < 100) quality.samples.push(intervalMs); // over 100 ms is a stall, not a slow machine
+  if (quality.samples.length < 90) return;
+  const verdict = judgeQuality(quality.samples, !!gpuTimer);
+  quality.samples.length = 0;
+  updatePacing();
+  if (verdict === 'slow') {
+    if (quality.tryingUp) quality.failedUp = true;
+    quality.tryingUp = false;
+    quality.good = 0;
+    if (quality.tier < QUALITY.length - 1) setQuality(quality.tier + 1);
+  } else if (verdict === 'roomy' && quality.tier > 0 && !quality.failedUp) {
+    quality.tryingUp = false;
+    if (++quality.good >= 5) { quality.good = 0; quality.tryingUp = true; setQuality(quality.tier - 1); }
+  } else {
+    quality.good = 0;
+    quality.tryingUp = false;
+  }
 }
 
 function frame(now) {
@@ -2023,9 +2310,16 @@ function frame(now) {
     mouseEuler.set(-lift, 0, (mouse.x - 0.5) * 1.4);
     mouseQ.setFromEuler(mouseEuler);
     visualQ(mouseQ, batTarget);
-    if (playing && keySwingT <= 0) feedSwing(DOWN.clone().applyQuaternion(mouseQ), clockNow());
+    if (playing && keySwingT <= 0) feedSwing(_tipMouse.copy(DOWN).applyQuaternion(mouseQ), clockNow());
   }
-  bat.quaternion.slerp(batTarget, 1 - Math.exp(-dt * 40));
+  // Phone: a small difference is hand tremor, followed gently so the bat (and the batter holding it) stays
+  // steady in the stance; a big one is a swing, followed almost at once. Swing timing reads the raw phone
+  // data, so this only affects what's drawn.
+  const batGap = bat.quaternion.angleTo(batTarget);
+  const batRate = S.input === 'phone' ? 8 + 80 * Math.min(1, batGap / 0.3) : 40;
+  // Paused means frozen: the bat, the batter and the fielders hold their poses until play resumes.
+  const frozen = S.screen === 'paused';
+  if (!frozen) bat.quaternion.slerp(batTarget, 1 - Math.exp(-dt * batRate));
 
   if (playing) {
     S.phaseT += dt;
@@ -2033,7 +2327,14 @@ function frame(now) {
       S.del = makeDelivery(S.diff, S.balls);
       S.phase = 'runup';
       S.phaseT = 0;
+      S.fieldSet = false;
+      placeKeeper(S.del.spin);
+    } else if (S.phase === 'idle') {
+      walkHome(dt);
     } else if (S.phase === 'runup') {
+      // Fielders keep jogging in through the start of the run-up; whatever is left is settled well before release.
+      if (S.phaseT < 1) walkHome(dt);
+      else if (!S.fieldSet) { S.fieldSet = true; resetField(); }
       const k = Math.min(1, S.phaseT / 1.7);
       bowler.g.position.set(S.del.spin ? -0.7 : -1.0, Math.abs(Math.sin(S.phaseT * 12)) * 0.08 * (1 - k), THREE.MathUtils.lerp(-34, BOWL_Z - 1.2, k));
       bowler.g.rotation.y = 0;
@@ -2042,6 +2343,10 @@ function frame(now) {
         S.phase = 'delivery';
         S.phaseT = 0;
         S.releaseAt = S.clock;
+        // Into the bowler's hand before it's shown, with a fresh trail: otherwise the first frames would show
+        // the ball where the last one ended and a streak from there to the bowler.
+        ball.position.copy(S.del.path[0]);
+        trailPts.length = 0;
         ball.visible = shadowDot.visible = true;
         $('speed').innerHTML = `${Math.round(S.del.kmh)} <small>km/h · ${S.del.spin ? 'spin' : 'pace'}</small>`;
         if (S.diff === 'club') {
@@ -2050,22 +2355,44 @@ function frame(now) {
         }
       }
     } else if (S.phase === 'delivery') {
+      const del = S.del;
       const t = S.clock - S.releaseAt;
-      const i = Math.max(0, Math.floor(t / S.del.h));
-      if (i < S.del.path.length) {
-        ball.position.copy(S.del.path[i]);
-      } else {
-        // The ball has gone past the bat without being hit.
-        if (S.del.hitsStumps) {
-          breakStumps(S.del.velAtContact);
+      const i = Math.max(0, Math.floor(t / del.h));
+      // A ball heading for the stumps waits there until a "good" swing could no longer reach it, then they break.
+      const breakAt = del.hitsStumps ? Math.max(del.stumpT, del.arrival + DIFFS[S.diff].win[1]) : Infinity;
+      if (del.hitsStumps && t >= del.stumpT) {
+        ball.position.copy(del.path[del.stumpI]);
+        if (t >= breakAt && !del.broken) {
+          del.broken = true;
+          breakStumps(del.velAtContact);
           sfx.stumps();
-          sfx.groan();
           buzz(300, 255);
-          endBall({ out: true, text: 'BOWLED!', sub: S.missed ? 'Swung and missed' : 'Through the gate' });
+        }
+      } else if (i < del.path.length) {
+        ball.position.copy(del.path[i]);
+      } else {
+        ball.visible = false; // through to the keeper
+      }
+      // The call waits until any swing would be too late, so a late swing still gets its feedback. A phone
+      // swing reaches the game after the Bluetooth delay, and the bottom of a swing is only recognised a few
+      // samples after it happens, so the wait allows for both.
+      const grace = (S.input === 'phone' ? phoneLag : 0) + 0.06;
+      if (t >= Math.max(del.arrival + LATE_WINDOW + grace, del.hitsStumps ? breakAt : del.path.length * del.h)) {
+        // The ball has gone past the bat without being hit.
+        const cp = del.contactPos;
+        if (del.hitsStumps) {
+          sfx.groan();
+          endBall({ out: true, text: 'BOWLED!', how: 'bowled',
+            sub: S.missed ? 'Swung and missed' : S.earlySwing ? 'Too early, through the gate' : 'Left it and lost the stumps' });
         } else if (isWide(S.del)) {
           endBall({ wide: true });
+        } else if (S.missed) {
+          // Where the ball beat the bat (x: + is the off side).
+          const sub = cp.y > 1.25 ? 'Beaten by the bounce' : cp.x > 0.12 ? 'Past the outside edge'
+            : cp.x < -0.12 ? 'Missed it down the leg side' : 'Beaten, just over the stumps';
+          endBall({ runs: 0, text: 'Beaten!', sub });
         } else {
-          endBall({ runs: 0, text: S.missed ? 'Beaten!' : 'Dot ball', sub: S.missed ? 'Past the outside edge' : 'Left alone' });
+          endBall({ runs: 0, text: 'Dot ball', sub: S.earlySwing ? 'Swung too early' : 'Left alone' });
         }
         ball.visible = false;
       }
@@ -2075,19 +2402,9 @@ function frame(now) {
     } else if (S.phase === 'hit') {
       updateHit(dt);
     } else if (S.phase === 'result') {
-      if (S.hit && !S.hit.done) {
-        // Let the ball keep rolling a little after the call.
-        S.hit.vel.multiplyScalar(Math.exp(-dt * 2));
-        S.hit.pos.addScaledVector(S.hit.vel, dt);
-        S.hit.pos.y = Math.max(BALL_R, S.hit.pos.y);
-        ball.position.copy(S.hit.pos);
-      }
-      if (S.phaseT > 2.2) {
-        if (!checkEnd()) {
-          for (const f of [...fielders, bowlerFielder]) f.p.g.position.copy(f.home);
-          nextBall(0.6);
-        }
-      }
+      if (S.hit) settleBall(S.hit, dt);
+      if (S.phaseT > 0.4) walkHome(dt); // a moment to take in the call, then everyone heads back
+      if (S.phaseT > 2.2 && !checkEnd()) nextBall(0.6);
     }
   }
 
@@ -2104,7 +2421,7 @@ function frame(now) {
   }
 
   // Keep the ball readable from the broadcast camera: a minimum on-screen size and a short trail.
-  const camDist = camera.position.distanceTo(ball.getWorldPosition(new THREE.Vector3()));
+  const camDist = camera.position.distanceTo(ball.getWorldPosition(_camTarget));
   const grow = Math.max(1, camDist / 14);
   ball.scale.setScalar(grow);
   shadowDot.scale.setScalar(grow);
@@ -2130,7 +2447,9 @@ function frame(now) {
       _seg.subVectors(p, q);
       if (_seg.lengthSq() < 1e-8) _seg.set(0, 0, 1);
       _off.subVectors(_camLocal, p).cross(_seg).normalize().multiplyScalar(width * (1 - (i / TRAIL_N) * 0.7));
-      trailArr.set([p.x + _off.x, p.y + _off.y, p.z + _off.z, p.x - _off.x, p.y - _off.y, p.z - _off.z], i * 6);
+      const o = i * 6;
+      trailArr[o] = p.x + _off.x; trailArr[o + 1] = p.y + _off.y; trailArr[o + 2] = p.z + _off.z;
+      trailArr[o + 3] = p.x - _off.x; trailArr[o + 4] = p.y - _off.y; trailArr[o + 5] = p.z - _off.z;
     }
     trailGeo.attributes.position.needsUpdate = true;
   }
@@ -2143,37 +2462,43 @@ function frame(now) {
     // Slow broadcast orbit of the ground behind the menus.
     const a = (now / 1000) * 0.045;
     const kk = 1 - Math.exp(-dt * 1.5);
-    camera.position.lerp(new THREE.Vector3(FIELD_CENTER.x + Math.sin(a) * 78, 30, FIELD_CENTER.y + Math.cos(a) * 78), kk);
-    camLook.lerp(new THREE.Vector3(0, 0, -12), kk);
+    camera.position.lerp(_camTarget.set(FIELD_CENTER.x + Math.sin(a) * 78, 30, FIELD_CENTER.y + Math.cos(a) * 78), kk);
+    camLook.lerp(_camTarget.set(0, 0, -12), kk);
   } else if (follow) {
-    const bp = S.hit.pos.clone();
+    const bp = _camBall.copy(S.hit.pos);
     bp.x *= side;
-    camera.position.lerp(new THREE.Vector3(bp.x * 0.35, 16 + Math.min(20, Math.hypot(bp.x, bp.z) * 0.25), 22 + bp.z * 0.25), k);
+    camera.position.lerp(_camTarget.set(bp.x * 0.35, 16 + Math.min(20, Math.hypot(bp.x, bp.z) * 0.25), 22 + bp.z * 0.25), k);
     camLook.lerp(bp, k);
   } else {
-    camera.position.lerp(new THREE.Vector3(batCam.pos.x * side, batCam.pos.y, batCam.pos.z), k);
+    camera.position.lerp(_camTarget.set(batCam.pos.x * side, batCam.pos.y, batCam.pos.z), k);
     camLook.lerp(batCam.look, k);
   }
   camera.lookAt(camLook);
 
   // Swing meter: how fast the bat is moving, with a line at the speed that counts as a swing.
+  // (Only touches the page when a value changes, so the HUD costs nothing on quiet frames.)
   const cfgS = SWING[S.input] || SWING.mouse;
-  $('meterFill').style.height = Math.min(100, (sw.speed / (cfgS.start * 2.5)) * 100) + '%';
-  $('meter').classList.toggle('flash', swingFlash > 0);
+  setHud('meterH', Math.round(Math.min(100, (sw.speed / (cfgS.start * 2.5)) * 100)), (v) => { $('meterFill').style.height = v + '%'; });
+  setHud('meterFlash', swingFlash > 0, (v) => $('meter').classList.toggle('flash', v));
   swingFlash = Math.max(0, swingFlash - dt * 3);
-  $('meter').style.display = playing ? '' : 'none';
+  setHud('meterShow', playing, (v) => { $('meter').style.display = v ? '' : 'none'; });
   if (bannerT > 0 && (bannerT -= dt) <= 0) hideBanner();
   if (timingT > 0 && (timingT -= dt) <= 0) $('timingBox').classList.remove('show');
   if (hintT > 0 && (hintT -= dt) <= 0) $('hint').textContent = '';
 
-  animateBatter(dt);
-  animatePeople(dt);
+  if (!frozen) {
+    animateBatter(dt);
+    animatePeople(dt);
+  }
   drawFieldMap(dt);
+  const gpuQuery = gpuTimer?.begin();
   renderer.render(scene, camera);
+  if (gpuQuery) gpuTimer.end(gpuQuery);
 }
-renderer.setAnimationLoop(frame);
+renderer.setAnimationLoop(loop);
 // Canvas text (big screen) needs the web font; redraw once it has loaded.
 document.fonts?.ready.then(() => {
+  bigScreen.invalidate();
   inningsLabel();
   drawBoards(boardAtlas.image.getContext('2d'), boardAtlas.image.width, boardAtlas.image.height);
   boardAtlas.needsUpdate = true;
@@ -2184,4 +2509,19 @@ for (const o of scene.children) {
   o.updateMatrixWorld(true);
   o.traverse((c) => { c.matrixAutoUpdate = false; });
 }
+
+// Compile every shader now, including the ball, its trail and its shadow, which stay hidden until the first
+// delivery: otherwise the GPU compiles them the moment the ball appears and that first ball stutters.
+{
+  const hidden = [ball, shadowDot, trailLine].filter((o) => !o.visible);
+  hidden.forEach((o) => { o.visible = true; });
+  renderer.compile(scene, camera);
+  hidden.forEach((o) => { o.visible = false; });
+}
+
+// For automated checks only.
+window.__boundary = { S, DIFFS, MODES, playShot, startInnings, clockNow, makeDelivery, fielders, bowlerFielder, keeper, ball, camera, renderer,
+  toMenu, nextBall, resolveShot, updateHit, settleBall, pad, frame, world, lefty, bat, batPivot, batter, bp, trailLine, fieldSnap,
+  get phoneLag() { return phoneLag; }, set phoneLag(v) { phoneLag = v; }, get cal() { return cal; },
+  quality, QUALITY, adaptQuality, judgeQuality, gpuTimer, pacing, loop, updatePacing };
 
