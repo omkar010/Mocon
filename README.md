@@ -16,6 +16,7 @@ web/sword/      Sword Duel: first-person sword fight
 web/cadence/    Cadence: rhythm slashing to generated music
 web/tiltway/    Tiltway: tilt-the-board marble maze
 web/cricket/    Boundary: 3D cricket batting
+web/lastcall/   Last Call: tilt-to-pour bartending
 PROTOCOL.md     Wire format, for anyone not using the SDK
 ```
 
@@ -122,6 +123,28 @@ The side facing the bowler is the bat face.
 
 Open <http://localhost:8080/cricket/>. Mouse: move up to lift the bat, flick down and sideways to swing.
 Keys: ← ↓ → to swing, hold Shift to loft. Tuning lives at the top of `web/cricket/game.js`.
+
+## Last Call
+
+A bartending game. Hold the phone upright by its top, screen facing you, like a bottle by the neck, and press
+**Serve** to open the bar. Tip the phone to the right to pour into the glass on screen; the bottle on screen tips
+exactly as far as the phone does.
+
+- **Phone buttons:** Gin, Rum, Tonic and Lime pick up a bottle, **Serve** hands the drink over, **Dump** empties
+  the glass so you can start again. Lay the phone flat on the table to pause, then pick it up and press Serve.
+- **Pouring:** a bottle only pours once the liquid reaches the spout, so a full bottle pours at about 38° and a nearly
+  empty one needs about 118°. Tip further for a faster stream. The stream takes a moment to fall, so stop just before the line.
+- **Glugs:** the phone buzzes once for every 10 ml that leaves the bottle, so you can pour by feel.
+- **Shaken drinks** are built in a steel tin you can't see into, so you count the glugs. Press Serve, then shake the
+  phone hard (it reads linear acceleration) until the meter fills.
+- **Tips:** each drink earns up to $10 for being within 3 ml of the recipe and served quickly. Wrong bottles, spills and
+  slow service cost tips; a badly wrong drink is sent back, and customers leave if you take too long.
+- **Five nights**, from a quiet Monday with fill lines on every glass to a rush with no lines and impatient customers.
+  Bottles start part-empty and can run dry mid-shift; the fresh one is full, so it pours sooner. One star opens the next night.
+
+Open <http://localhost:8080/lastcall/>. Mouse: drag right on the bar to tip the bottle, let go to stand it up.
+Keys: → tips and ← tips back, 1–4 pick a bottle, Enter serves, X dumps, Space shakes, Esc pauses. Bottles, drinks,
+nights and tuning are at the top of `web/lastcall/game.js`.
 
 ## Put it online for free
 
