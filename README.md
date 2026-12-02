@@ -10,7 +10,6 @@ static files (GitHub Pages, Cloudflare Pages, Netlify…).
 ```
 app/            Android controller app (Kotlin, Jetpack Compose)
 web/mocon.js    Browser SDK — copy into any game
-web/demo.html   Test bench: live data, 3D sword, layout switching
 web/index.html  Home page linking every game
 web/sword/      Sword Duel: first-person sword fight
 web/cadence/    Cadence: rhythm slashing to generated music
