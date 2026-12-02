@@ -81,7 +81,8 @@ show which way is left and right, so the bat on screen always follows your swing
 The side facing the bowler is the bat face.
 
 - **Footwork:** the batter moves their feet to the delivery like a real player: forward to full balls, back
-  and across to short ones (pitching more than about 6 m away). It's timed to the median phase lengths of
+  and across to short ones (pitching more than about 6 m away), and across to the line of the ball, so the bat
+  meets a ball well outside off stump (or one leaving the batter) instead of swinging at thin air. It's timed to the median phase lengths of
   about 8,200 annotated strokes in the UJ-AQA CricketVision dataset (Moodley & van der Haar, WACV 2025):
   ~0.75 s build-up, ~0.14 s downswing, ~0.45 s follow-through. Only these summary timings are used; no data
   from the dataset is included.
@@ -98,16 +99,23 @@ The side facing the bowler is the bat face.
 
 - **Lofted shots** can go for six, but deep fielders can catch them (Shift lofts with a keyboard).
 - **Timing:** windows depend on the level (Club: ±80 ms perfect, ±150 good, ±250 edge; International:
-  ±50/100/170). Edges can carry to the keeper; later than that is a miss and the ball may hit the stumps.
-  Swinging too early just shows how early you were; you can still swing again for that ball.
+  ±50/100/170). Late (outside) edges can carry to the keeper, who stands back behind the batting camera;
+  early (inside) edges go fine on the leg side. Later than the edge window is a miss ("Too late", up to 300 ms) and
+  the ball may hit the stumps. Swinging too early just shows how early you were; you can still swing again for that ball.
 - **Feedback:** every swing shows how many ms early or late it was, and a swing meter (bottom left)
   shows bat speed against the line a swing has to cross. Lifting the bat back never counts as a swing.
-- **Bluetooth delay** is learned from your swings: if you're consistently judged late, the game shifts
-  its timing to match your phone and computer (saved in the browser).
-- Pace and spin overs alternate; bowlers mix yorkers, full balls, good lengths and bouncers. Fielders react,
-  cut off the ball, and run to catch lofted shots. Runs depend on how far the ball goes before it's stopped.
+- **Bluetooth delay** is learned from your swings that meet the ball: if you're consistently judged late, the game
+  shifts its timing to match your phone and computer (saved in the browser). Clear misses don't count.
+- **Steady bat:** small hand tremor is smoothed out so the batter stands still in the stance, while a real swing
+  is followed almost instantly. Swing timing always reads the raw phone data.
+- Pace and spin overs alternate; bowlers mix yorkers, full balls, good lengths and bouncers that arrive at chest to
+  head height. Anything too wide or over head height to reach is called a wide. Fielders react, cut off the ball,
+  and run to catch lofted shots. Runs depend on how far the ball goes before it's stopped.
 - Modes: **Chase** (2 overs, 3 wickets), **Super Over** (6 balls, 2 wickets), **Nets** (endless practice).
-  Three bowling levels: Club (with a marker where the ball will pitch), County, International.
+  Three bowling levels: Club (with a marker where the ball will pitch), County, International. A chase that ends
+  one run short of the target leaves the scores level, which is a tie.
+- **Pausing:** Esc or the phone's Pause button; switching to another tab or window pauses too. Esc while taking guard
+  goes back to the menu.
 
 Open <http://localhost:8080/cricket/>. Mouse: move up to lift the bat, flick down and sideways to swing.
 Keys: ← ↓ → to swing, hold Shift to loft. Tuning lives at the top of `web/cricket/game.js`.
