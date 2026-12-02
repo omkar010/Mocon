@@ -660,16 +660,15 @@ function activateFury() {
   banner('Fury!', 0.8);
 }
 
+// The breather before the next opponent counts down in the frame loop (not a timer), so pausing during it
+// (Esc, the phone's Pause, or the phone dropping out) just holds it instead of losing the next opponent.
+const BREATHER = 2.6;
 function nextRound() {
   if (game.round + 1 >= D.opponents) return win();
   game.mode = 'between';
+  game.betweenLeft = BREATHER;
   game.playerHp = Math.min(100, game.playerHp + D.heal);
   setHint(`You catch your breath. +${D.heal} health.`, 2.5);
-  setTimeout(() => {
-    if (game.mode !== 'between') return;
-    game.round++;
-    spawnFoe(game.round);
-  }, 2600);
 }
 
 function lose() {
@@ -827,6 +826,8 @@ pad.addEventListener('disconnect', () => {
   ui.phoneBadge.textContent = '';
   if (game.input === 'phone') pauseGame('disconnect');
 });
+// Switching to another tab or window pauses, so an attack doesn't carry on the instant you come back.
+document.addEventListener('visibilitychange', () => { if (document.hidden) pauseGame(); });
 
 async function setupPhoneLayout() {
   await pad.setLayout({ title: 'Sword Duel', buttons: ['Fury', 'Pause'] });
@@ -1012,6 +1013,10 @@ renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   updateAim(dt, now);
+  if (game.mode === 'between' && (game.betweenLeft -= dt) <= 0) {
+    game.round++;
+    spawnFoe(game.round);
+  }
   if (foe && ['fight', 'intro'].includes(game.mode)) updateFoe(dt);
   if (game.mode === 'fight' && game.furyActive > 0) game.furyActive = Math.max(0, game.furyActive - dt);
   steel.emissive.setHex(game.furyActive > 0 ? 0x8a5a10 : 0x000000);
