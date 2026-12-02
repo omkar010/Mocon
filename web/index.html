@@ -4,23 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mocon Games</title>
+<link rel="icon" href="icons/mocon.svg?v=2" type="image/svg+xml">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
-  :root { --bg: #f6f5f1; --fg: #1c1c1a; --muted: #6a6a64; --card: #fff; --line: #e3e1da; --accent: #2f6fde; }
+  /* Brand: ink and one coral accent (from the logo). The accent is deepened for text on light backgrounds
+     and lightened on dark ones, so tags stay readable in both. */
+  :root { --bg: #f6f5f1; --fg: #1c1c1a; --muted: #6a6a64; --card: #fff; --line: #e3e1da; --accent: #c94a2c; --mark-ring: transparent; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #141413; --fg: #efede6; --muted: #9c9a92; --card: #1e1e1c; --line: #33322e; --accent: #7aa5f2; }
+    :root { --bg: #141413; --fg: #efede6; --muted: #9c9a92; --card: #1e1e1c; --line: #33322e; --accent: #ff8a6b; --mark-ring: rgba(255,255,255,.14); }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.55 Inter, system-ui, sans-serif; }
   main { max-width: 920px; margin: 0 auto; padding: 48px 16px 64px; }
-  h1 { font-size: clamp(32px, 6vw, 48px); font-weight: 800; margin: 0 0 8px; letter-spacing: -.02em; }
+  h1 { font-size: clamp(32px, 6vw, 48px); font-weight: 800; margin: 0 0 8px; letter-spacing: -.02em; display: flex; align-items: center; gap: .35em; }
+  /* The logo is the same file as the tab icon; on a dark page a faint ring keeps its ink tile from disappearing. */
+  .mark { width: .95em; height: .95em; flex: none; display: block; border-radius: 23%; box-shadow: 0 0 0 1px var(--mark-ring); }
   .lede { color: var(--muted); max-width: 620px; margin: 0 0 32px; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
   a.game { display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: inherit; background: var(--card);
            border: 1px solid var(--line); border-radius: 16px; padding: 20px; transition: transform .15s, border-color .15s; }
   a.game:hover { transform: translateY(-2px); border-color: var(--accent); }
-  .swatch { height: 96px; border-radius: 10px; margin-bottom: 8px; display: flex; align-items: center; justify-content: center; font-size: 40px; }
+  .swatch { height: 96px; border-radius: 10px; margin-bottom: 8px; display: flex; align-items: center; justify-content: center; color: #fff; }
+  .swatch svg { width: 46px; height: 46px; transition: transform .2s; }
+  a.game:hover .swatch svg { transform: scale(1.08); }
+  /* Line icons: one 24-unit grid and one stroke weight for the whole set. */
+  .ic { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  @media (prefers-reduced-motion: reduce) { a.game, .swatch svg { transition: none; } a.game:hover .swatch svg { transform: none; } }
   a.game b { font-size: 19px; }
   a.game span { color: var(--muted); font-size: 14px; }
   .tag { font-size: 12px; font-weight: 600; color: var(--accent); }
@@ -33,38 +43,32 @@
 </head>
 <body>
 <main>
-  <h1>Mocon Games</h1>
+  <h1><img class="mark" src="icons/mocon.svg?v=2" alt="">Mocon Games</h1>
   <p class="lede">Your Android phone is the controller. Open the Mocon app, pick a game, and connect over Bluetooth. Every game also plays with a mouse or keyboard.</p>
   <div class="grid">
     <a class="game" href="sword/">
-      <div class="swatch" style="background:linear-gradient(135deg,#1b1f2a,#5a4630)">⚔️</div>
+      <div class="swatch" style="background:linear-gradient(135deg,#1b1f2a,#5a4630)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3v3.5L10.5 17 7 13.5 17.5 3Z"/><path d="M5 12l7 7"/><path d="M8.5 15.5 4.5 19.5"/><circle cx="3.6" cy="20.4" r="1"/></svg></div>
       <b>Sword Duel</b>
       <span>Slash past guards and parry glowing strikes in a first-person duel.</span>
       <span class="tag">Swing · parry</span>
     </a>
     <a class="game" href="cadence/">
-      <div class="swatch" style="background:linear-gradient(135deg,#0b0c22,#ff3fb4)">🎵</div>
+      <div class="swatch" style="background:linear-gradient(135deg,#0b0c22,#ff3fb4)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5.5l11-2V16"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg></div>
       <b>Cadence</b>
       <span>Cut flying blocks on the beat in the direction of each arrow.</span>
       <span class="tag">Rhythm · swing direction</span>
     </a>
     <a class="game" href="tiltway/">
-      <div class="swatch" style="background:linear-gradient(135deg,#12312f,#f4a259)">🟠</div>
+      <div class="swatch" style="background:linear-gradient(135deg,#12312f,#f4a259)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g transform="translate(0 -1.5)"><path d="M3 18.5 21 13.5"/><circle cx="7.16" cy="12.15" r="3.2"/><path d="M13.2 9.6l3.2-.9M14.4 12.4l4.3-1.2"/></g></svg></div>
       <b>Tiltway</b>
       <span>Tilt the board to roll a steel ball past holes and over narrow bridges.</span>
       <span class="tag">Tilt · precision</span>
     </a>
     <a class="game" href="cricket/">
-      <div class="swatch" style="background:linear-gradient(135deg,#0e2a1a,#58a845)">🏏</div>
+      <div class="swatch" style="background:linear-gradient(135deg,#0e2a1a,#58a845)"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><g transform="rotate(35 12 12)"><path d="M12 2.5V7"/><rect x="9.5" y="7" width="5" height="13.5" rx="2"/></g><circle cx="18.5" cy="18.5" r="2.2"/></svg></div>
       <b>Boundary</b>
       <span>Bat in a 3D stadium: time your swing, place it in the gaps, clear the rope.</span>
       <span class="tag">Cricket · timing · placement</span>
-    </a>
-    <a class="game" href="demo.html">
-      <div class="swatch" style="background:linear-gradient(135deg,#dfe6f3,#9fb4dd)">🧪</div>
-      <b>Test bench</b>
-      <span>Live sensor readings, button states and layout switching, for checking your phone.</span>
-      <span class="tag">Tools</span>
     </a>
   </div>
   <div class="steps">

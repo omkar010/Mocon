@@ -1516,6 +1516,7 @@ function resolveShot(shot, az) {
       S.hit = { pos: cp.clone(), vel, bounced: false, start: S.clock, keeperCatch: true, gloves: to };
       S.phase = 'hit';
       S.phaseT = 0;
+      showHitBall(cp);
       return;
     }
     az = (err < 0 ? -1 : 1) * rand(2.3, 2.8);
@@ -1538,6 +1539,15 @@ function launch(pos, az, elev, speed, lofted) {
   S.phase = 'hit';
   S.phaseT = 0;
   if (!lofted) S.hit.pos.y = Math.max(S.hit.pos.y, 0.3);
+  showHitBall(S.hit.pos);
+}
+
+// A shot can reach the game after the delivered ball has already gone past the batter and been hidden: a phone
+// swing arrives after the Bluetooth delay. So the hit ball always starts at the bat, visible, with a fresh trail.
+function showHitBall(pos) {
+  ball.position.copy(pos);
+  ball.visible = shadowDot.visible = true;
+  trailPts.length = 0;
 }
 
 // Where a lofted ball comes down to catching height, so fielders can run there.
